@@ -1,0 +1,208 @@
+ Katapayadi-based End-to-End Encryption Design
+=============================================
+
+Overview
+--------
+- Goal: Provide an end-to-end message confidentiality and integrity pipeline that:
+  1) Encrypts a user message with proven cryptography (AES-256-GCM),
+  2) Converts the resulting ciphertext to a decimal-digit string (digits 0–9),
+  3) Encodes each digit to a Sanskrit syllable using the Katapayadi mapping (the table you provided),
+  4) Stores the resulting Sanskrit phrase in Firestore for transport,
+  5) Anchors an integrity hash of the ciphertext on a blockchain (optional; smart-contract example included),
+  6) Receiver performs the reverse operations to obtain the plaintext.
+
+Rationale
+---------
+- The Katapayadi syllable encoding is an obfuscation layer (steganographic substitution).
+- Real confidentiality is provided by AES-256-GCM; Katapayadi hides the ciphertext inside Sanskrit-like text.
+- Blockchain anchoring stores an immutable timestamped hash of the message to provide provenance and non-repudiation. It does NOT replace cryptography.
+
+High-level Flow
+---------------
+Sender:
+1. Plaintext -> UTF-8 bytes
+2. Create ephemeral symmetric key (per-session) via ECDH or use pre-shared key
+3. Encrypt with AES-256-GCM => ciphertext (bytes) + auth tag + iv
+4. Convert ciphertext bundle to a single decimal-digit string (base10) using BigInt conversion
+5. Map each decimal digit to a Sanskrit syllable using the Katapayadi table
+6. Optionally, compute SHA-256(ciphertext bundle) and submit the hash to a blockchain smart contract (anchors)
+7. Push {sanskritPhrase, meta: {iv, pubkey/cipherKeyInfo, chainTx}} into Firestore
+
+Receiver:
+1. Read document from Firestore
+2. Extract Sanskrit phrase and reverse-map to decimal-digit string
+3. Convert decimal-digit string back to ciphertext bundle (BigInt -> bytes)
+4. Decrypt with AES-256-GCM using derived/shared key -> plaintext
+5. Optionally verify stored blockchain anchor hash matches computed SHA-256
+
+Katapayadi mapping (use provided image/table)
+--------------------------------------------
+- The attached image contains the Katapayadi Sankhya table mapping consonants to digits 0–9. In practice each digit maps to several consonants (many-to-one) which increases variability.
+- Implementation detail: represent the mapping as a JSON object where each digit ("0".."9") maps to an array of one-or-more syllables (strings in Unicode Devanagari).
+- Example (small illustrative mapping — replace with exact mappings from your image):
+
+{
+  "0": ["न","ञ"],
+  "1": ["क","ट","प","य"],
+  "2": ["ख","ठ","फ","र"],
+  "3": ["ग","ड","ब","ल"],
+  "4": ["घ","ढ","भ","व"],
+  "5": ["ङ","ण","म","श"],
+  "6": ["च","त","स"],
+  "7": ["छ","थ","ष"],
+  "8": ["ज","द","ह"],
+  "9": ["झ","ध"]
+}
+
+- Use the exact glyphs from the attached table when implementing. The file above is illustrative.
+
+Encoding choices and why decimal digits
+--------------------------------------
+- The ciphertext is arbitrary bytes. We need digits 0–9 only. We therefore convert the full ciphertext bundle (iv + ciphertext + tag) to a decimal string by interpreting the byte sequence as a big integer and calling toString(10). This yields only chars 0–9.
+- Alternative: Base10 encoding of the raw bytes avoids separators and is deterministic.
+
+Putting variability back into the Sanskrit phrase
+------------------------------------------------
+- For each decimal digit, pick one of the consonants assigned to that digit. To avoid predictable patterns, derive a simple PRNG seeded from the encryption key (or HMAC of key+index) and pick uniformly from the available syllables for that digit. This makes frequency analysis harder.
+- You may also insert harmless vowel markers per Katapayadi rules so the phrase looks natural. The rules you provided (vowels at start have zero value, etc.) should be followed when writing the final Sanskrit phrase.
+
+Pseudocode (sender)
+--------------------
+
+// Inputs: plaintext (string), receiverPublicKey (for ECDH) or sharedKey
+// Outputs: sanskritPhrase (string), firestoreDoc
+
+1. key = deriveSessionKey(senderPrivateKey, receiverPublicKey) // e.g., ECDH -> HKDF -> 32 bytes
+2. iv = randomBytes(12)
+3. ciphertext = AES-256-GCM-Encrypt(key, iv, utf8(plaintext)) // returns bytes + auth tag
+4. bundle = iv || ciphertext || tag
+5. decimal = bigIntFromBytes(bundle).toString(10)
+6. sanskrit = mapDigitsToSanskrit(decimal, keySeededPRNG)
+7. sha = sha256(bundle)
+8. chainTx = submitHashToChain(sha) // optional
+9. firestoreDoc = { phrase: sanskrit, meta: { keyInfo, chainTx } }
+
+Pseudocode (receiver)
+----------------------
+
+1. doc = firestore.get(docId)
+2. sanskrit = doc.phrase
+3. decimal = reverseMapSanskritToDigits(sanskrit)
+4. bundle = bytesFromBigInt(BigInt(decimal))
+5. iv, ciphertext, tag = splitBundle(bundle)
+6. key = deriveSessionKey(receiverPrivateKey, senderPublicKey)
+7. plaintext = AES-256-GCM-Decrypt(key, iv, ciphertext, tag)
+8. verify chainTx hash matches sha256(bundle) if chainTx exists
+
+Concrete JS examples
+--------------------
+- The following are minimal illustrative snippets. In production, use careful error handling, secure key storage, and run over HTTPS.
+
+1) Converting bytes <-> decimal string (Node/browser JS)
+
+function bytesToDecimalString(bytes) {
+  let hex = Array.from(bytes, b => b.toString(16).padStart(2,'0')).join('')
+  let big = BigInt('0x' + hex)
+  return big.toString(10)
+}
+
+function decimalStringToBytes(decStr) {
+  let big = BigInt(decStr)
+  let hex = big.toString(16)
+  if (hex.length % 2) hex = '0' + hex
+  let bytes = new Uint8Array(hex.length/2)
+  for (let i=0;i<bytes.length;i++) bytes[i] = parseInt(hex.substr(i*2,2),16)
+  return bytes
+}
+
+2) Mapping digits -> Sanskrit phrase (JS)
+
+// mapping: object where mapping['0'] = ['न','ञ', ...]
+function mapDigitsToSanskrit(decimalStr, mapping, seededPRNG){
+  let out = []
+  for (let i=0;i<decimalStr.length;i++){
+    let d = decimalStr[i]
+    let arr = mapping[d]
+    let idx = Math.floor(seededPRNG.next() * arr.length)
+    out.push(arr[idx])
+    // optionally append a vowel marker here to make it readable
+  }
+  return out.join('')
+}
+
+3) Firestore upload (client-side JS)
+
+import { initializeApp } from 'firebase/app'
+import { getFirestore, collection, addDoc } from 'firebase/firestore'
+
+const firebaseConfig = {
+  apiKey: "AIzaSyADoTjWyED81PNXhimVTLLPCqyLW5xa-Rw",
+  authDomain: "chat-viz.firebaseapp.com",
+  projectId: "chat-viz",
+  storageBucket: "chat-viz.firebasestorage.app",
+  messagingSenderId: "171418222410",
+  appId: "1:171418222410:web:9e19f67d8cc60ef9f80bb3",
+  measurementId: "G-DMG9YSRBDZ"
+}
+
+const app = initializeApp(firebaseConfig)
+const db = getFirestore(app)
+
+async function sendPhrase(sanskritPhrase, meta){
+  await addDoc(collection(db,'messages'), { phrase: sanskritPhrase, meta, createdAt: Date.now() })
+}
+
+Security & Hardening notes
+--------------------------
+- Use ECDH (X25519) for ephemeral key agreement or well-managed public keys. Never hardcode symmetric keys in the client.
+- Use AES-256-GCM for authenticated encryption.
+- Keep private keys secure (OS keystore / secure enclave / user wallet).
+- The Katapayadi layer is obfuscation — do not rely on it for secrecy.
+- Use TLS for transport (Firestore uses HTTPS).
+- For optimal security, rotate ephemeral session keys and use forward secrecy (ECDH ephemeral keys).
+
+Blockchain anchoring (optional)
+------------------------------
+- Purpose: provide immutable timestamped anchoring of the ciphertext hash. Store only SHA-256(bundle) to avoid exposing data.
+- Minimal Solidity contract example (publish to a testnet first):
+
+pragma solidity ^0.8.0;
+contract MessageAnchor {
+  mapping(bytes32 => uint256) public timestamp;
+  function anchor(bytes32 h) public {
+    require(timestamp[h] == 0, "already anchored");
+    timestamp[h] = block.timestamp;
+  }
+}
+
+- Use `ethers.js` to call `anchor`. The sender pays gas. Alternatively, maintain a permissioned private chain that you control.
+
+Why this is hard to crack
+-------------------------
+- AES-256-GCM provides strong confidentiality and authentication.
+- The Katapayadi mapping hides the ciphertext inside plausible Sanskrit text and multiple consonants per digit plus PRNG selection increases complexity for frequency attacks.
+- Blockchain anchoring makes forgery detectable.
+
+Files to implement next (suggested)
+---------------------------------
+- `src/crypto/katapayadi.js` — mapping functions, bytes<->decimal, digit->syllable, reverse mapping
+- `src/crypto/aes.js` — key derivation (ECDH/HKDF), AES-GCM wrappers
+- `src/firebase/send.js` — wrapper to upload message docs
+- `src/firebase/receive.js` — subscription and decryption
+- `contracts/MessageAnchor.sol` — solidity contract above
+
+Next steps I can take for you
+----------------------------
+- Implement the JS library (`katapayadi.js` and `aes.js`) and unit tests.
+- Add a small React demo component that encrypts a message, encodes it, and writes it to Firestore.
+- Implement the smart contract and a simple `ethers.js` anchor helper.
+
+If you'd like, I will now implement the JS library files and a small React demo that encrypts and decodes messages end-to-end.
+
+References
+----------
+- Use Web Crypto (browser) or `crypto` (Node) for production cryptography.
+- Katapayadi Sankhya: use your provided table as the definitive mapping.
+
+---
+End of spec

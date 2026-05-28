@@ -1,0 +1,16 @@
+{
+  "name": "katapayadi-backend-js",
+  "version": "1.0.0",
+  "description": "Node.js backend for Katapayadi encryption, Firestore storage, and decryption.",
+  "type": "module",
+  "main": "app.js",
+  "scripts": {
+    "start": "node server.js",
+    "cli": "node app.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.18.4",
+    "firebase-admin": "^11.11.0"
+  }
+}
